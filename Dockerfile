@@ -1,50 +1,78 @@
-# Infrastructure-as-Code TestKit for Centos
+# Infrastructure-as-Code TestKit for CentOS
 #
-# VERSION 7
+# VERSION: 7
+
+# Pinned tools, copied from their official images
+FROM hashicorp/terraform:1.17.3 AS terraform
+FROM hashicorp/packer:1.16.3 AS packer
+FROM hashicorp/vault:2.2.3 AS vault
+FROM hashicorp/consul:2.1.1 AS consul
+FROM docker:29.10.2-cli AS docker
+FROM amazon/aws-cli:2.44.10 AS awscli
+FROM ghcr.io/jqlang/jq:1.8.2 AS jq
+FROM ghcr.io/astral-sh/uv:0.14.0 AS uv
 
 FROM centos:7
 
-ENV DEBIAN_FRONTEND=noninteractive
+# Ansible needs a UTF-8 locale; CentOS 7 has no C.UTF-8
+ENV LANG=en_US.UTF-8
 
-COPY requirements.txt requirements.txt
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-RUN yum erase -y -q docker \
-        docker-client \
-        docker-client-latest \
-        docker-common \
-        docker-latest \
-        docker-latest-logrotate \
-        docker-logrotate \
-        docker-selinux \
-        docker-engine-selinux \
-        docker-engine &&\
-    yum-config-manager -y -q --add-repo https://download.docker.com/linux/centos/docker-ce.repo &&\
+# CentOS 7 is end-of-life, so its packages now come from the CentOS archive
+# hadolint ignore=DL3033,SC2016
+RUN sed -i \
+        -e 's|^mirrorlist=|#mirrorlist=|' \
+        -e 's|^#baseurl=http://mirror.centos.org/centos/$releasever|baseurl=https://vault.centos.org/7.9.2009|' \
+        /etc/yum.repos.d/CentOS-Base.repo && \
+    yum upgrade -y -q && \
     yum install -y -q \
+        ca-certificates \
         curl \
-        docker-ce \
-        docker-compose \
         gcc \
+        git \
         gzip \
-        jq \
-        python-devel \
-        python-setuptools \
+        make \
+        openssh-clients \
+        python3 \
+        rsync \
+        sudo \
+        tar \
         unzip \
         wget \
-        yum-utils &&\
-    yum upgrade -y -q &&\
-    yum clean all -y -q &&\
-    ln -fs /usr/share/zoneinfo/Etc/UTC /etc/localtime &&\
-    ln -fs /usr/share/zoneinfo/Etc/UTC /etc/timezone &&\
-    easy_install -q --upgrade pip &&\
-    pip install --ignore-installed --upgrade -qqq -r requirements.txt &&\
-    wget -q -O terraform.zip https://releases.hashicorp.com/terraform/0.12.11/terraform_0.12.11_linux_amd64.zip &&\
-    unzip -o -qq terraform.zip -d /usr/bin/ &&\
-    wget -q -O packer.zip https://releases.hashicorp.com/packer/1.4.4/packer_1.4.4_linux_amd64.zip &&\
-    unzip -o -qq packer.zip -d /usr/bin/ &&\
-    wget -q -O vault.zip https://releases.hashicorp.com/vault/1.2.3/vault_1.2.3_linux_amd64.zip &&\
-    unzip -o -qq vault.zip -d /usr/bin/ &&\
-    wget -q -O consul.zip https://releases.hashicorp.com/consul/1.6.1/consul_1.6.1_linux_amd64.zip &&\
-    unzip -o -qq consul.zip -d /usr/bin/ &&\
-    wget -q -O /usr/bin/terratest_log_parser https://github.com/gruntwork-io/terratest/releases/download/v0.21.0/terratest_log_parser_linux_amd64
+        which && \
+    yum clean all
+
+COPY --from=terraform /bin/terraform /usr/bin/terraform
+COPY --from=packer /bin/packer /usr/bin/packer
+COPY --from=vault /bin/vault /usr/bin/vault
+COPY --from=consul /bin/consul /usr/bin/consul
+COPY --from=jq /jq /usr/bin/jq
+COPY --from=docker /usr/local/bin/docker /usr/bin/docker
+COPY --from=docker /usr/local/libexec/docker/cli-plugins /usr/local/libexec/docker/cli-plugins
+COPY --from=awscli /usr/local/aws-cli /usr/local/aws-cli
+
+ADD --chmod=755 \
+    --checksum=sha256:04b79f5f197917659f209fede8e5192e14ff1051f431ac87fe2232e11658c23a \
+    https://github.com/gruntwork-io/terratest/releases/download/v1.0.1/terratest_log_parser_linux_amd64 \
+    /usr/bin/terratest_log_parser
+
+# Ansible and Molecule get their own Python, separate from the system one
+COPY requirements.txt /opt/iac-testkit/requirements.txt
+COPY --from=uv /uv /tmp/uv
+RUN export UV_PYTHON_INSTALL_DIR=/opt/python UV_NO_CACHE=1 && \
+    /tmp/uv venv -q --python 3.13 --managed-python /opt/iac-testkit/venv && \
+    /tmp/uv pip install -q --python /opt/iac-testkit/venv -r /opt/iac-testkit/requirements.txt && \
+    rm /tmp/uv && \
+    ln -s /opt/iac-testkit/venv/bin/{ansible*,molecule,yamllint} /usr/local/bin/ && \
+    ln -s /usr/bin/packer /usr/local/bin/packer && \
+    ln -s /usr/local/aws-cli/v2/current/bin/aws /usr/local/bin/aws && \
+    ln -s /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/bin/docker-compose && \
+    ln -fs /usr/share/zoneinfo/Etc/UTC /etc/localtime
+
+# Last on the path, so python3 is still the system Python
+ENV PATH="$PATH:/opt/iac-testkit/venv/bin"
+
+LABEL org.opencontainers.image.source="https://github.com/gtrummell/iac-testkit-centos"
 
 ENTRYPOINT [ "/bin/bash", "-c" ]
